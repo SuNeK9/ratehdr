@@ -117,8 +117,9 @@ const (
 // Numeric fields are -1 when the server did not send them.
 type Limit struct {
 	// Name identifies the bucket within its scheme: "requests",
-	// "project-tokens", "priority-input-tokens", an IETF policy name, or a
-	// GitHub resource such as "core". It is never empty.
+	// "project-tokens", "priority-input-tokens", an IETF policy name, a
+	// GitLab throttle, or a GitHub resource such as "core". It is never
+	// empty.
 	Name string
 	// Kind is what the bucket counts.
 	Kind Kind
@@ -128,7 +129,8 @@ type Limit struct {
 	// Max is the size of the bucket (x-ratelimit-limit, q, and so on).
 	Max       int64
 	Remaining int64
-	// Used is only sent by some APIs (x-ratelimit-used on GitHub).
+	// Used is only sent by some APIs (x-ratelimit-used on GitHub,
+	// RateLimit-Observed on GitLab, Shopify's call limit).
 	Used int64
 
 	// Reset is when the bucket is expected to be full again (or, for IETF

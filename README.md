@@ -3,8 +3,8 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/happyx94/ratehdr.svg)](https://pkg.go.dev/github.com/happyx94/ratehdr)
 [![CI](https://github.com/happyx94/ratehdr/actions/workflows/ci.yml/badge.svg)](https://github.com/happyx94/ratehdr/actions/workflows/ci.yml)
 
-Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub, X, Linear, HubSpot,
-Shopify) and retry politely in Go.
+Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub, GitLab, X, Linear,
+HubSpot, Shopify) and retry politely in Go.
 
 Every API spells its limits differently: OpenAI sends `6m0s`, Anthropic sends an RFC 3339 time,
 GitHub sends Unix seconds, OpenRouter sends Unix milliseconds, Cloudflare sends an IETF structured field.
@@ -82,7 +82,7 @@ client := &http.Client{
 | --- | --- | --- | --- |
 | `RetryAfter` | `Retry-After`, `retry-after-ms` | seconds, HTTP-date, ms | [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota) |
 | `IETF` | `RateLimit`, `RateLimit-Policy` | seconds | [draft 12](https://www.ietf.org/archive/id/draft-ietf-httpapi-ratelimit-headers-12.html), [Cloudflare](https://developers.cloudflare.com/fundamentals/api/reference/limits/) |
-| `IETFLegacy` | `RateLimit-Limit`, `-Remaining`, `-Reset` | seconds | [draft 06](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06) |
+| `IETFLegacy` | `RateLimit-Limit`, `-Remaining`, `-Reset`, plus GitLab's `-Name`, `-Observed`, `-ResetTime` | seconds, Unix s (GitLab) | [draft 06](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06), [GitLab](https://docs.gitlab.com/administration/settings/user_and_ip_rate_limits/) |
 | `OpenAI` | `x-ratelimit-{limit,remaining,reset}-{name}` | `1s`, `6m0s`, `20ms`, or seconds | [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota), [Groq](https://console.groq.com/docs/rate-limits), [Mistral](https://docs.mistral.ai/resources/known-limitations) |
 | `Anthropic` | `anthropic-ratelimit-{name}-{limit,remaining,reset}`, `anthropic-priority-*`, `anthropic-fast-*` | RFC 3339 | [Anthropic](https://platform.claude.com/docs/en/api/rate-limits) |
 | `XRateLimit` | `x-ratelimit-{limit,remaining,used,reset,resource}` | Unix s or ms | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits) |
@@ -125,10 +125,18 @@ client := &http.Client{
   `-Interval-Milliseconds`) and the daily cap is `daily`, which resets at midnight in the account's
   time zone. Search endpoints send none of these headers. On a 429 without `Retry-After`, `Transport` falls back to backoff. The deprecated
   `-Secondly` pair is skipped.
+- **GitLab** sends the draft 06 trio with a Unix-seconds reset, plus `RateLimit-Name` (used as the
+  limit's `Name`, for example `throttle_authenticated_api`) and `RateLimit-Observed` (`Used`). It
+  rounds `RateLimit-Limit` to a per-minute figure but counts `Remaining` against the real limit, so on
+  a self-managed instance with a one-hour window the headers can say 120 max and 7150 remaining.
+  When `Observed` is sent and something remains, `Max` is `Remaining + Used` instead. When
+  `Remaining` is 0 the real limit can't be recovered, so `Max` stays the per-minute figure and `Used`
+  may be larger than it. Only the most restrictive throttle is reported, and per-action limits such
+  as issue creation are not in these headers at all.
 - **Shopify** REST reports a leaky bucket as `used/size`. `Used` and `Max` come from it and
   `Remaining` is the difference. There is no reset time; the bucket drains at a rate set by the plan.
-- **Clock skew.** Absolute resets (Anthropic, GitHub, OpenRouter, Linear, X) are compared with your
-  clock. If your clock is off, so is the wait.
+- **Clock skew.** Absolute resets (Anthropic, GitHub, GitLab, OpenRouter, Linear, X) are compared with
+  your clock. If your clock is off, so is the wait.
 - Header names are matched case-insensitively, so a hand-built `http.Header` with lower-case keys
   works too.
 

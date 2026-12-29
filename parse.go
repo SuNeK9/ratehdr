@@ -449,7 +449,15 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 // RateLimit-Limit may carry quota policies ("100, 100;w=60"); the first
 // value is the limit and a matching w parameter gives the window.
 //
+// GitLab adds RateLimit-Name (the throttle), RateLimit-Observed (requests
+// counted in the window) and, on a 429, RateLimit-ResetTime (an HTTP-date).
+// It also rounds RateLimit-Limit to a per-minute figure while Remaining is
+// counted against the real limit, so with a one-hour window the trio can say
+// 120 max and 7150 remaining. When Observed is sent and something remains,
+// Max is taken from Remaining + Observed, which is the real limit.
+//
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06
+// https://docs.gitlab.com/administration/settings/user_and_ip_rate_limits/
 func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
 	lim, hasLim := vals["ratelimit-limit"]
 	rem, hasRem := vals["ratelimit-remaining"]
@@ -457,22 +465,64 @@ func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
 	if !hasLim && !hasRem && !hasRst {
 		return nil
 	}
-	l := newLimit("default", Requests, IETFLegacy)
+	name := "default"
+	if n, ok := vals["ratelimit-name"]; ok {
+		// A proxy may have joined repeated lines with ", ".
+		n, _, _ = strings.Cut(n, ",")
+		if n = strings.TrimSpace(n); isLimitName(n) {
+			name = n
+		}
+	}
+	l := newLimit(name, Requests, IETFLegacy)
 	if hasLim {
 		l.Max, l.Window = parseLegacyLimit(lim)
 	}
 	if hasRem {
 		l.Remaining = parseCount(firstToken(rem))
 	}
+	if obs, ok := vals["ratelimit-observed"]; ok {
+		l.Used = parseCount(firstToken(obs))
+	}
+	if l.Remaining > 0 && l.Used >= 0 && l.Remaining <= math.MaxInt64-l.Used {
+		if total := l.Remaining + l.Used; total != l.Max {
+			l.Max = total
+			l.Window = 0 // the w parameter, if any, described the rounded figure
+		}
+	}
 	if hasRst {
 		if t, ok := parseReset(firstToken(rst), now); ok {
 			l.Reset = t
 		}
 	}
-	if l.Max < 0 && l.Remaining < 0 && l.Reset.IsZero() {
+	// RateLimit-ResetTime is only a fallback: GitLab always sends
+	// RateLimit-Reset next to it. A value joined with ", " (an HTTP-date
+	// already has a comma) is not split here.
+	if l.Reset.IsZero() {
+		if v, ok := vals["ratelimit-resettime"]; ok {
+			if t, ok := parseHTTPDate(v, now); ok {
+				l.Reset = t
+			}
+		}
+	}
+	if l.Max < 0 && l.Remaining < 0 && l.Used < 0 && l.Reset.IsZero() {
 		return nil
 	}
 	return []Limit{l}
+}
+
+// isLimitName accepts a short header token (letters, digits, "_", "-",
+// ".") as a limit name, so odd values never end up in logs or metrics labels.
+func isLimitName(v string) bool {
+	if v == "" || len(v) > 64 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func firstToken(v string) string {

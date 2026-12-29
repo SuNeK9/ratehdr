@@ -1,9 +1,11 @@
 package ratehdr
 
 import (
+	"math"
 	"net/http"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -233,4 +235,125 @@ func TestMixedSortOrder(t *testing.T) {
 	if !reflect.DeepEqual(order, want) {
 		t.Errorf("order = %v, want %v", order, want)
 	}
+}
+
+func gitlab(name string, limit, remaining, used int64, reset time.Time) Limit {
+	return Limit{Name: name, Kind: Requests, Scheme: IETFLegacy, Max: limit, Remaining: remaining, Used: used, Reset: reset}
+}
+
+func TestGitLab(t *testing.T) {
+	// Header set from https://docs.gitlab.com/administration/settings/user_and_ip_rate_limits/
+	// and lib/gitlab/rack_attack/request_throttle_data.rb.
+	h := hdr(
+		"RateLimit-Name", "throttle_authenticated_api",
+		"RateLimit-Limit", "2000",
+		"RateLimit-Observed", "67",
+		"RateLimit-Remaining", "1933",
+		"RateLimit-Reset", unixS(30*time.Second),
+	)
+	checkLimits(t, h, IETFLegacy, []Limit{
+		gitlab("throttle_authenticated_api", 2000, 1933, 67, after(30*time.Second)),
+	})
+}
+
+func TestGitLabRoundedLimit(t *testing.T) {
+	// Self-managed defaults: 7200 requests per 3600s. GitLab rounds
+	// RateLimit-Limit to a per-minute figure (120) but counts Remaining
+	// against the real limit, so Max comes from Remaining + Observed.
+	h := hdr(
+		"RateLimit-Name", "throttle_authenticated_api",
+		"RateLimit-Limit", "120",
+		"RateLimit-Observed", "50",
+		"RateLimit-Remaining", "7150",
+		"RateLimit-Reset", unixS(20*time.Minute),
+	)
+	checkLimits(t, h, IETFLegacy, []Limit{
+		gitlab("throttle_authenticated_api", 7200, 7150, 50, after(20*time.Minute)),
+	})
+
+	// A period shorter than a minute rounds the other way: 10 per 30s is
+	// sent as 20.
+	h = hdr(
+		"RateLimit-Limit", "20",
+		"RateLimit-Observed", "4",
+		"RateLimit-Remaining", "6",
+	)
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 10, 6, 4, time.Time{})})
+}
+
+func TestGitLabThrottled(t *testing.T) {
+	// Over the limit: Remaining is 0, so the real limit can't be recovered
+	// and the sent figure stays.
+	reset := now.Add(30 * time.Second).UTC().Truncate(time.Second)
+	h := hdr(
+		"Retry-After", "30",
+		"RateLimit-Name", "throttle_unauthenticated_api",
+		"RateLimit-Limit", "60",
+		"RateLimit-Observed", "67",
+		"RateLimit-Remaining", "0",
+		"RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10),
+		"RateLimit-ResetTime", reset.Format(http.TimeFormat),
+	)
+	info := checkLimits(t, h, IETFLegacy|RetryAfter, []Limit{
+		gitlab("throttle_unauthenticated_api", 60, 0, 67, reset),
+	})
+	if wait, ok := info.WaitFor(); !ok || wait != 30*time.Second {
+		t.Errorf("WaitFor = %v, %v; want 30s, true", wait, ok)
+	}
+}
+
+func TestGitLabResetTimeFallback(t *testing.T) {
+	reset := now.Add(time.Minute).UTC().Truncate(time.Second)
+	h := hdr(
+		"RateLimit-Limit", "60",
+		"RateLimit-Remaining", "0",
+		"RateLimit-ResetTime", reset.Format(http.TimeFormat),
+	)
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 60, 0, -1, reset)})
+}
+
+func TestLegacyNameValidated(t *testing.T) {
+	for _, n := range []string{"has space", "semi;colon", strings.Repeat("a", 65), "caf\u00e9"} {
+		h := hdr("RateLimit-Name", n, "RateLimit-Limit", "10", "RateLimit-Remaining", "5")
+		checkLimits(t, h, IETFLegacy, []Limit{lim("default", Requests, IETFLegacy, 10, 5, time.Time{}, 0)})
+	}
+	// Name alone, with no limit headers, is not a limit.
+	if got := Parse(hdr("RateLimit-Name", "x"), now); len(got.Limits) != 0 {
+		t.Errorf("got %+v, want no limits", got.Limits)
+	}
+}
+
+func TestLegacyWithoutObservedUnchanged(t *testing.T) {
+	// Servers that don't send RateLimit-Observed parse as before, even when
+	// Remaining exceeds Limit.
+	h := hdr("RateLimit-Limit", "100, 100;w=60", "RateLimit-Remaining", "150")
+	checkLimits(t, h, IETFLegacy, []Limit{lim("default", Requests, IETFLegacy, 100, 150, time.Time{}, time.Minute)})
+}
+
+func TestGitLabEdgeCases(t *testing.T) {
+	// The w parameter described the rounded figure, so it goes when Max changes.
+	h := hdr("RateLimit-Limit", "120, 120;w=60", "RateLimit-Observed", "50", "RateLimit-Remaining", "7150")
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 7200, 7150, 50, time.Time{})})
+
+	// When the sum matches the sent limit, the window stays.
+	h = hdr("RateLimit-Limit", "100, 100;w=60", "RateLimit-Observed", "40", "RateLimit-Remaining", "60")
+	want := gitlab("default", 100, 60, 40, time.Time{})
+	want.Window = time.Minute
+	checkLimits(t, h, IETFLegacy, []Limit{want})
+
+	// A sum that would overflow keeps the sent limit.
+	h = hdr("RateLimit-Limit", "120", "RateLimit-Observed", "1", "RateLimit-Remaining", "9223372036854775807")
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 120, math.MaxInt64, 1, time.Time{})})
+
+	// A bad Observed is ignored.
+	h = hdr("RateLimit-Limit", "120", "RateLimit-Observed", "lots", "RateLimit-Remaining", "7150")
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 120, 7150, -1, time.Time{})})
+
+	// Observed without Remaining is reported but can't fix Max.
+	h = hdr("RateLimit-Limit", "120", "RateLimit-Observed", "50")
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 120, -1, 50, time.Time{})})
+
+	// A name joined by a proxy uses the first value.
+	h = hdr("RateLimit-Name", "throttle_authenticated_api, throttle_authenticated_api", "RateLimit-Limit", "10", "RateLimit-Remaining", "5")
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("throttle_authenticated_api", 10, 5, -1, time.Time{})})
 }
