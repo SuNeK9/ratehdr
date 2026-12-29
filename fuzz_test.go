@@ -20,6 +20,11 @@ func FuzzParse(f *testing.F) {
 		{"Retry-After", "9223372036.854776"},
 		{"retry-after-ms", "9223372036854.776"},
 		{"x-ratelimit-reset", "1797906600000000"},
+		{"X-RateLimit-Requests-Reset", "1797908100000"},
+		{"x-rate-limit-reset", "1797906600"},
+		{"x-user-limit-24hour-remaining", "0"},
+		{"X-HubSpot-RateLimit-Interval-Milliseconds", "10000"},
+		{"X-Shopify-Shop-Api-Call-Limit", "32/40"},
 	}
 	for _, s := range seeds {
 		f.Add(s[0], s[1])

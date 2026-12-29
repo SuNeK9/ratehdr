@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -401,5 +402,28 @@ func TestTransportEarliestResetWhenNoneExhausted(t *testing.T) {
 	}
 	if w := fs.waits[1]; w != 10*time.Second {
 		t.Errorf("second wait %v, want MaxWait", w)
+	}
+}
+
+func TestTransportXDailyCapReturned(t *testing.T) {
+	// X's user cap is spent for hours and there is no Retry-After: the
+	// response comes back instead of a long sleep.
+	reset := strconv.FormatInt(time.Now().Add(5*time.Hour).Unix(), 10)
+	srv, n, _ := server(t, status(429,
+		"x-rate-limit-limit", "100",
+		"x-rate-limit-remaining", "99",
+		"x-rate-limit-reset", strconv.FormatInt(time.Now().Add(15*time.Minute).Unix(), 10),
+		"x-user-limit-24hour-limit", "100",
+		"x-user-limit-24hour-remaining", "0",
+		"x-user-limit-24hour-reset", reset,
+	))
+	fs := &fakeSleep{}
+	resp, err := client(&Transport{sleep: fs.sleep, MaxWait: 30 * time.Second}).Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 429 || *n != 1 || len(fs.waits) != 0 {
+		t.Errorf("got %d after %d requests, waits %v", resp.StatusCode, *n, fs.waits)
 	}
 }

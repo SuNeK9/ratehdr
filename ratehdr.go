@@ -15,6 +15,12 @@
 //     anthropic-priority-* and anthropic-fast-* variants.
 //   - x-ratelimit-{limit,remaining,used,reset,resource} without a suffix:
 //     GitHub, OpenRouter and many others.
+//   - x-ratelimit-{name}-{limit,remaining,reset}, with the bucket name first:
+//     Linear (requests, complexity and per-endpoint limits).
+//   - x-rate-limit-{limit,remaining,reset} with a dash in "rate-limit": the X
+//     API, which also sends x-app-limit-24hour-* and x-user-limit-24hour-*.
+//   - HubSpot's x-hubspot-ratelimit-* headers.
+//   - Shopify's x-shopify-shop-api-call-limit ("32/40").
 //
 // Header names are matched case-insensitively. Unknown or malformed values are
 // skipped; Parse never fails.
@@ -45,6 +51,17 @@ const (
 	// XRateLimit is x-ratelimit-{limit,remaining,reset} without a suffix,
 	// used by GitHub, OpenRouter and others.
 	XRateLimit
+	// XRateLimitNamed is x-ratelimit-{name}-{limit,remaining,reset}, with the
+	// bucket name before the field (Linear).
+	XRateLimitNamed
+	// XRateLimitDashed is x-rate-limit-{limit,remaining,reset} plus the X
+	// API's x-app-limit-24hour-* and x-user-limit-24hour-* families.
+	XRateLimitDashed
+	// HubSpot is x-hubspot-ratelimit-{max,remaining,interval-milliseconds}
+	// and the daily pair.
+	HubSpot
+	// Shopify is x-shopify-shop-api-call-limit.
+	Shopify
 )
 
 var schemeNames = []struct {
@@ -57,6 +74,10 @@ var schemeNames = []struct {
 	{OpenAI, "openai"},
 	{Anthropic, "anthropic"},
 	{XRateLimit, "x-ratelimit"},
+	{XRateLimitNamed, "x-ratelimit-named"},
+	{XRateLimitDashed, "x-rate-limit"},
+	{HubSpot, "hubspot"},
+	{Shopify, "shopify"},
 }
 
 // Has reports whether all bits of o are set in s.

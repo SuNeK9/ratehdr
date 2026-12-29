@@ -79,6 +79,10 @@ func Parse(h http.Header, now time.Time) Info {
 	limits = append(limits, parseSuffixed(vals, now)...)
 	limits = append(limits, parseAnthropic(vals, now)...)
 	limits = append(limits, parseXRateLimit(vals, now)...)
+	limits = append(limits, parseNamed(vals, now)...)
+	limits = append(limits, parseDashed(vals, now)...)
+	limits = append(limits, parseHubSpot(vals)...)
+	limits = append(limits, parseShopify(vals)...)
 	for _, l := range limits {
 		info.Source |= l.Scheme
 	}
