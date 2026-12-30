@@ -83,6 +83,7 @@ func Parse(h http.Header, now time.Time) Info {
 	limits = append(limits, parseDashed(vals, now)...)
 	limits = append(limits, parseHubSpot(vals)...)
 	limits = append(limits, parseShopify(vals)...)
+	limits = append(limits, parseZendesk(vals, now)...)
 	for _, l := range limits {
 		info.Source |= l.Scheme
 	}
@@ -401,9 +402,17 @@ func parseAnthropic(vals map[string]string, now time.Time) []Limit {
 // GitHub:     https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
 // OpenRouter: https://openrouter.ai/docs/api-reference/limits
 //
+// Discord:    https://docs.discord.com/developers/topics/rate-limits
+// Reddit:     https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki
+//
 // GitHub sends reset as Unix seconds, OpenRouter as Unix milliseconds; the
 // size heuristic in parseReset tells them apart. x-ratelimit-reset-after, if
 // sent, is seconds from now and takes precedence over x-ratelimit-reset.
+//
+// The name is x-ratelimit-resource (GitHub), else x-ratelimit-bucket
+// (Discord's id for routes that count against the same limit,
+// minus the channel, guild or webhook id), else "default". When no
+// limit is sent but used and remaining are (Reddit), Max is their sum.
 func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 	lim, hasLim := vals["x-ratelimit-limit"]
 	rem, hasRem := vals["x-ratelimit-remaining"]
@@ -416,6 +425,11 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 	name := "default"
 	if r := vals["x-ratelimit-resource"]; r != "" {
 		name = r
+	} else if b, ok := vals["x-ratelimit-bucket"]; ok {
+		b, _, _ = strings.Cut(b, ",") // a proxy may have joined repeated lines
+		if b = strings.TrimSpace(b); isLimitName(b) {
+			name = b
+		}
 	}
 	l := newLimit(name, Requests, XRateLimit)
 	if hasLim {
@@ -426,6 +440,9 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 	}
 	if hasUsed {
 		l.Used = parseCount(used)
+	}
+	if l.Max < 0 && l.Used >= 0 && l.Remaining >= 0 && l.Remaining <= math.MaxInt64-l.Used {
+		l.Max = l.Used + l.Remaining
 	}
 	if hasAfter {
 		if d, ok := parseSeconds(after); ok {

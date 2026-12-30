@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.4.0
+
+Breaking:
+
+- Discord limits are named by `X-RateLimit-Bucket` instead of `default`.
+- New `Scheme` value `Zendesk`. A `switch` over `Scheme` that expects a fixed set of values sees a new one.
+- `Max` is now filled for responses with `x-ratelimit-used` and `-remaining` but no readable
+  `-limit`, where it was missing.
+- A response with only a bare `X-Rate-Limit` header now yields a `XRateLimitDashed` limit.
+
+Changes:
+
+- Discord: `X-RateLimit-Bucket` becomes the limit's `Name`. Pair it with the route's channel,
+  guild or webhook id to key a queue. `X-RateLimit-Reset-After` was already preferred over
+  `X-RateLimit-Reset`.
+- Reddit, and any API that sends `x-ratelimit-used` and `-remaining` without `-limit`: `Max` is
+  `Used + Remaining`.
+- Zendesk: the per-endpoint `Zendesk-RateLimit-{endpoint}` headers (`total=100; remaining=99;
+  resets=41`) are read. New scheme `Zendesk`, with the endpoint as the name. The bare `X-Rate-Limit`
+  account limit fills `Max` of the `XRateLimitDashed` limit when `X-Rate-Limit-Limit` is absent.
+- Mapbox: `X-Rate-Limit-Interval` fills `Window`.
+
 ## v0.3.0
 
 - GitLab: `RateLimit-Name` becomes the limit's `Name` (it was always `default`), `RateLimit-Observed`

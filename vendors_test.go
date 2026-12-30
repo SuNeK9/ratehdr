@@ -211,8 +211,8 @@ func TestShopify(t *testing.T) {
 }
 
 func TestNewSchemeStrings(t *testing.T) {
-	s := XRateLimit | XRateLimitNamed | XRateLimitDashed | HubSpot | Shopify
-	if got := s.String(); got != "x-ratelimit|x-ratelimit-named|x-rate-limit|hubspot|shopify" {
+	s := XRateLimit | XRateLimitNamed | XRateLimitDashed | HubSpot | Shopify | Zendesk
+	if got := s.String(); got != "x-ratelimit|x-ratelimit-named|x-rate-limit|hubspot|shopify|zendesk" {
 		t.Errorf("got %q", got)
 	}
 }
@@ -356,4 +356,159 @@ func TestGitLabEdgeCases(t *testing.T) {
 	// A name joined by a proxy uses the first value.
 	h = hdr("RateLimit-Name", "throttle_authenticated_api, throttle_authenticated_api", "RateLimit-Limit", "10", "RateLimit-Remaining", "5")
 	checkLimits(t, h, IETFLegacy, []Limit{gitlab("throttle_authenticated_api", 10, 5, -1, time.Time{})})
+}
+
+func TestDiscord(t *testing.T) {
+	// https://docs.discord.com/developers/topics/rate-limits
+	// X-RateLimit-Reset-After wins over the absolute reset, and the bucket id
+	// names the limit.
+	h := hdr(
+		"X-RateLimit-Limit", "5",
+		"X-RateLimit-Remaining", "0",
+		"X-RateLimit-Reset", unixS(time.Hour), // a skewed clock would show this
+		"X-RateLimit-Reset-After", "1.250",
+		"X-RateLimit-Bucket", "abcd1234",
+	)
+	info := checkLimits(t, h, XRateLimit, []Limit{
+		lim("abcd1234", Requests, XRateLimit, 5, 0, after(1250*time.Millisecond), 0),
+	})
+	if d, ok := info.WaitFor(); !ok || d != 1250*time.Millisecond {
+		t.Errorf("WaitFor = %v, %v", d, ok)
+	}
+
+	// A global 429 carries only Retry-After, Global and Scope.
+	g := Parse(hdr("Retry-After", "65", "X-RateLimit-Global", "true", "X-RateLimit-Scope", "global"), now)
+	if g.Source != RetryAfter || len(g.Limits) != 0 || g.RetryAfter != 65*time.Second {
+		t.Errorf("global 429: %+v", g)
+	}
+
+	// GitHub's resource still wins, and an odd bucket value is not used.
+	checkLimits(t, hdr("X-RateLimit-Remaining", "1", "X-RateLimit-Resource", "core", "X-RateLimit-Bucket", "abcd"), XRateLimit, []Limit{
+		lim("core", Requests, XRateLimit, -1, 1, time.Time{}, 0),
+	})
+	checkLimits(t, hdr("X-RateLimit-Remaining", "1", "X-RateLimit-Bucket", "a b"), XRateLimit, []Limit{
+		lim("default", Requests, XRateLimit, -1, 1, time.Time{}, 0),
+	})
+}
+
+func TestReddit(t *testing.T) {
+	// https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki
+	// No limit header: Max is used + remaining. Reset is seconds to the end
+	// of the period.
+	want := lim("default", Requests, XRateLimit, 100, 98, after(388*time.Second), 0)
+	want.Used = 2
+	checkLimits(t, hdr("X-Ratelimit-Used", "2", "X-Ratelimit-Remaining", "98.0", "X-Ratelimit-Reset", "388"), XRateLimit, []Limit{want})
+
+	// A sent limit is never replaced.
+	gh := lim("default", Requests, XRateLimit, 60, 10, time.Time{}, 0)
+	gh.Used = 49
+	checkLimits(t, hdr("X-RateLimit-Limit", "60", "X-RateLimit-Remaining", "10", "X-RateLimit-Used", "49"), XRateLimit, []Limit{gh})
+
+	// Only one of the two: nothing to add up.
+	one := lim("default", Requests, XRateLimit, -1, -1, time.Time{}, 0)
+	one.Used = 3
+	checkLimits(t, hdr("X-RateLimit-Used", "3"), XRateLimit, []Limit{one})
+
+	// Overflow is left alone.
+	big := lim("default", Requests, XRateLimit, -1, math.MaxInt64, time.Time{}, 0)
+	big.Used = 1
+	checkLimits(t, hdr("X-RateLimit-Used", "1", "X-RateLimit-Remaining", strconv.FormatInt(math.MaxInt64, 10)), XRateLimit, []Limit{big})
+}
+
+func TestZendesk(t *testing.T) {
+	// https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting
+	h := hdr(
+		"X-Rate-Limit", "700",
+		"Ratelimit-Limit", "700",
+		"X-Rate-Limit-Remaining", "699",
+		"Ratelimit-Remaining", "699",
+		"Ratelimit-Reset", "41",
+		"Zendesk-Ratelimit-Tickets-Index", "total=100; remaining=99; resets=41",
+	)
+	checkLimits(t, h, IETFLegacy|XRateLimitDashed|Zendesk, []Limit{
+		lim("default", Requests, IETFLegacy, 700, 699, after(41*time.Second), 0),
+		lim("default", Requests, XRateLimitDashed, 700, 699, time.Time{}, 0),
+		lim("tickets-index", Requests, Zendesk, 100, 99, after(41*time.Second), 0),
+	})
+
+	// Several endpoints, odd spacing and case, a joined value, and a bad one.
+	h = hdr(
+		"zendesk-ratelimit-tickets-update", " Total = 100 ;REMAINING=0;resets=7 ",
+		"zendesk-ratelimit-tickets-index-deep-pagination", "total=30; remaining=29; resets=60, total=30; remaining=28; resets=60",
+		"zendesk-ratelimit-search-index", "garbage",
+		"zendesk-ratelimit-", "total=1",
+	)
+	info := checkLimits(t, h, Zendesk, []Limit{
+		lim("tickets-index-deep-pagination", Requests, Zendesk, 30, 29, after(time.Minute), 0),
+		lim("tickets-update", Requests, Zendesk, 100, 0, after(7*time.Second), 0),
+	})
+	if d, ok := info.WaitFor(); !ok || d != 7*time.Second {
+		t.Errorf("WaitFor = %v, %v", d, ok)
+	}
+
+	// x-rate-limit-limit, when sent, wins over the bare header.
+	checkLimits(t, hdr("X-Rate-Limit", "700", "X-Rate-Limit-Limit", "900"), XRateLimitDashed, []Limit{
+		lim("default", Requests, XRateLimitDashed, 900, -1, time.Time{}, 0),
+	})
+}
+
+func TestMapbox(t *testing.T) {
+	// https://docs.mapbox.com/api/
+	h := hdr(
+		"X-Rate-Limit-Interval", "60",
+		"X-Rate-Limit-Limit", "100000",
+		"X-Rate-Limit-Reset", unixS(30*time.Second),
+	)
+	checkLimits(t, h, XRateLimitDashed, []Limit{
+		lim("default", Requests, XRateLimitDashed, 100000, -1, after(30*time.Second), time.Minute),
+	})
+	// The interval alone is not a limit, and a bad one is ignored.
+	if got := Parse(hdr("X-Rate-Limit-Interval", "60"), now); len(got.Limits) != 0 {
+		t.Errorf("interval only: %+v", got.Limits)
+	}
+	checkLimits(t, hdr("X-Rate-Limit-Interval", "-5", "X-Rate-Limit-Limit", "10"), XRateLimitDashed, []Limit{
+		lim("default", Requests, XRateLimitDashed, 10, -1, time.Time{}, 0),
+	})
+}
+
+func TestV040Edges(t *testing.T) {
+	name := func(h http.Header) string {
+		ls := Parse(h, now).Limits
+		if len(ls) == 0 {
+			return ""
+		}
+		return ls[0].Name
+	}
+	if got := name(hdr("X-RateLimit-Remaining", "1", "X-RateLimit-Bucket", "abcd, abcd")); got != "abcd" {
+		t.Errorf("joined bucket: %q", got)
+	}
+	if got := name(hdr("X-RateLimit-Remaining", "1", "X-RateLimit-Bucket", "abcd", "X-RateLimit-Bucket", "abcd")); got != "abcd" {
+		t.Errorf("repeated bucket: %q", got)
+	}
+	if got := name(hdr("X-RateLimit-Remaining", "1", "X-RateLimit-Bucket", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")); got != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Errorf("64-char bucket: %q", got)
+	}
+	if got := name(hdr("X-RateLimit-Remaining", "1", "X-RateLimit-Bucket", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")); got != "default" {
+		t.Errorf("65-char bucket: %q", got)
+	}
+	if got := Parse(hdr("X-RateLimit-Limit", "abc", "X-RateLimit-Used", "1", "X-RateLimit-Remaining", "9"), now).Limits; len(got) != 1 || got[0].Max != 10 {
+		t.Errorf("unreadable limit: %+v", got)
+	}
+	if got := Parse(hdr("X-RateLimit-Used", "-1", "X-RateLimit-Remaining", "9"), now).Limits; len(got) != 1 || got[0].Max != -1 {
+		t.Errorf("negative used: %+v", got)
+	}
+	if got := Parse(hdr("X-Rate-Limit", "700"), now).Limits; !reflect.DeepEqual(got, []Limit{lim("default", Requests, XRateLimitDashed, 700, -1, time.Time{}, 0)}) {
+		t.Errorf("bare x-rate-limit: %+v", got)
+	}
+	if got := Parse(hdr("X-Rate-Limit-Interval", "9223372037", "X-Rate-Limit-Limit", "10"), now).Limits; len(got) != 1 || got[0].Window != 0 {
+		t.Errorf("huge interval: %+v", got)
+	}
+	got := Parse(hdr("X-Rate-Limit-Interval", "60", "x-app-limit-24hour-limit", "10"), now).Limits
+	if len(got) != 1 || got[0].Name != "app-24hour" || got[0].Window != 24*time.Hour {
+		t.Errorf("interval must not touch 24h family: %+v", got)
+	}
+	z := Parse(hdr("zendesk-ratelimit-deleted-tickets-destroy_many", "remaining=-1; resets=soon; total=", "zendesk-ratelimit-tickets-update", "resets=7", "zendesk-ratelimit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "total=1"), now).Limits
+	if !reflect.DeepEqual(z, []Limit{lim("tickets-update", Requests, Zendesk, -1, -1, after(7*time.Second), 0)}) {
+		t.Errorf("zendesk edges: %+v", z)
+	}
 }

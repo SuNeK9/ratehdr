@@ -1,6 +1,7 @@
 package ratehdr
 
 import (
+	"math"
 	"strings"
 	"time"
 )
@@ -54,7 +55,14 @@ func parseNamed(vals map[string]string, now time.Time) []Limit {
 // resets as Unix seconds; the size heuristic in parseReset is applied as for
 // the other families.
 //
+// Two neighbors share the default family. Zendesk sends the account limit
+// as a bare x-rate-limit next to x-rate-limit-remaining; it is used as Max
+// when x-rate-limit-limit is absent. Mapbox adds x-rate-limit-interval, the
+// window in seconds.
+//
 // https://docs.x.com/x-api/fundamentals/rate-limits
+// https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting
+// https://docs.mapbox.com/api/
 func parseDashed(vals map[string]string, now time.Time) []Limit {
 	families := []struct {
 		prefix, name string
@@ -67,6 +75,9 @@ func parseDashed(vals map[string]string, now time.Time) []Limit {
 	var out []Limit
 	for _, f := range families {
 		lim, hasLim := vals[f.prefix+"limit"]
+		if !hasLim && f.name == "default" {
+			lim, hasLim = vals["x-rate-limit"]
+		}
 		rem, hasRem := vals[f.prefix+"remaining"]
 		rst, hasRst := vals[f.prefix+"reset"]
 		if !hasLim && !hasRem && !hasRst {
@@ -74,6 +85,11 @@ func parseDashed(vals map[string]string, now time.Time) []Limit {
 		}
 		l := newLimit(f.name, Requests, XRateLimitDashed)
 		l.Window = f.window
+		if f.name == "default" {
+			if s := parseCount(vals["x-rate-limit-interval"]); s > 0 && s < math.MaxInt64/int64(time.Second) {
+				l.Window = time.Duration(s) * time.Second
+			}
+		}
 		if hasLim {
 			l.Max = parseCount(lim)
 		}
@@ -164,4 +180,48 @@ func parseShopify(vals map[string]string) []Limit {
 		l.Remaining = 0
 	}
 	return []Limit{l}
+}
+
+// parseZendesk handles Zendesk's per-endpoint headers,
+// zendesk-ratelimit-{name}: total=100; remaining=99; resets=41. total is the
+// allocation, remaining what is left and resets the seconds until it
+// refills. The name is the endpoint ("tickets-index", "tickets-update",
+// "search-index"). Zendesk's account-wide limit arrives in
+// x-rate-limit and the RateLimit-* trio, read by the other parsers.
+//
+// https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting
+// https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/
+func parseZendesk(vals map[string]string, now time.Time) []Limit {
+	const p = "zendesk-ratelimit-"
+	var out []Limit
+	for k, v := range vals {
+		name, ok := strings.CutPrefix(k, p)
+		if !ok || !isLimitName(name) {
+			continue
+		}
+		v, _, _ = strings.Cut(v, ",") // a proxy may have joined repeated lines
+		l := newLimit(name, Requests, Zendesk)
+		for _, part := range strings.Split(v, ";") {
+			key, val, ok := strings.Cut(part, "=")
+			if !ok {
+				continue
+			}
+			val = strings.TrimSpace(val)
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "total":
+				l.Max = parseCount(val)
+			case "remaining":
+				l.Remaining = parseCount(val)
+			case "resets":
+				if d, ok := parseSeconds(val); ok {
+					l.Reset = now.Add(d)
+				}
+			}
+		}
+		if l.Max < 0 && l.Remaining < 0 && l.Reset.IsZero() {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
 }

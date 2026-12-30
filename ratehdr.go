@@ -14,13 +14,16 @@
 //   - anthropic-ratelimit-{name}-{limit,remaining,reset} and the
 //     anthropic-priority-* and anthropic-fast-* variants.
 //   - x-ratelimit-{limit,remaining,used,reset,resource} without a suffix:
-//     GitHub, OpenRouter and many others.
+//     GitHub, OpenRouter, Discord (with x-ratelimit-reset-after and
+//     x-ratelimit-bucket), Reddit and many others.
 //   - x-ratelimit-{name}-{limit,remaining,reset}, with the bucket name first:
 //     Linear (requests, complexity and per-endpoint limits).
 //   - x-rate-limit-{limit,remaining,reset} with a dash in "rate-limit": the X
-//     API, which also sends x-app-limit-24hour-* and x-user-limit-24hour-*.
+//     API, which also sends x-app-limit-24hour-* and x-user-limit-24hour-*,
+//     Mapbox (x-rate-limit-interval) and Zendesk (a bare x-rate-limit).
 //   - HubSpot's x-hubspot-ratelimit-* headers.
 //   - Shopify's x-shopify-shop-api-call-limit ("32/40").
+//   - Zendesk's per-endpoint zendesk-ratelimit-* headers.
 //
 // Header names are matched case-insensitively. Unknown or malformed values are
 // skipped; Parse never fails.
@@ -62,6 +65,9 @@ const (
 	HubSpot
 	// Shopify is x-shopify-shop-api-call-limit.
 	Shopify
+	// Zendesk is zendesk-ratelimit-{endpoint} ("total=100; remaining=99;
+	// resets=41").
+	Zendesk
 )
 
 var schemeNames = []struct {
@@ -78,6 +84,7 @@ var schemeNames = []struct {
 	{XRateLimitDashed, "x-rate-limit"},
 	{HubSpot, "hubspot"},
 	{Shopify, "shopify"},
+	{Zendesk, "zendesk"},
 }
 
 // Has reports whether all bits of o are set in s.
