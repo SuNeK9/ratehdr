@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.1
+
+- Transport: a guessed wait from a reset far in the future (year 9999, say) saturated
+  `time.Duration`, and adding jitter wrapped it to a negative wait, so the retry fired at once
+  instead of waiting `MaxWait`. Jitter is now added only while it fits under `MaxWait`; the same
+  fix covers a huge `Retry-After` with `MaxWait` set near the maximum. Found and fixed by
+  @xmacg198620 in #1.
+
 ## v0.5.0
 
 - Discord: on a 429, `X-RateLimit-Global` and `X-RateLimit-Scope` are read into the new `Info`

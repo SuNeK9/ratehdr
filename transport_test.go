@@ -427,3 +427,43 @@ func TestTransportXDailyCapReturned(t *testing.T) {
 		t.Errorf("got %d after %d requests, waits %v", resp.StatusCode, *n, fs.waits)
 	}
 }
+
+func TestTransportFarFutureGuessedResetCappedByMaxWait(t *testing.T) {
+	// No bucket is exhausted, so the wait is guessed from the earliest
+	// reset. A reset centuries out saturates time.Duration; adding jitter
+	// must not overflow it into a negative (immediate) retry. The guessed
+	// wait is capped at MaxWait instead.
+	srv, _, _ := server(t,
+		status(429, "x-ratelimit-remaining-tokens", "120", "x-ratelimit-reset-tokens", "9999-01-01T00:00:00Z"),
+	)
+	fs := &fakeSleep{}
+	resp, err := client(&Transport{sleep: fs.sleep, MaxWait: 10 * time.Second}).Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(fs.waits) != 1 {
+		t.Fatalf("status %d, waits %v", resp.StatusCode, fs.waits)
+	}
+	if fs.waits[0] != 10*time.Second {
+		t.Errorf("wait = %v, want MaxWait (10s)", fs.waits[0])
+	}
+}
+
+func TestTransportHugeRetryAfterWithMaxMaxWait(t *testing.T) {
+	// With MaxWait at the Duration maximum, a saturated Retry-After is not
+	// over the cap, so it reaches the jitter step. It must stay positive.
+	srv, _, _ := server(t, status(429, "Retry-After", "99999999999999999999"))
+	fs := &fakeSleep{}
+	resp, err := client(&Transport{sleep: fs.sleep, MaxWait: maxDuration}).Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(fs.waits) != 1 {
+		t.Fatalf("status %d, waits %v", resp.StatusCode, fs.waits)
+	}
+	if fs.waits[0] != maxDuration {
+		t.Errorf("wait = %v, want %v", fs.waits[0], maxDuration)
+	}
+}
