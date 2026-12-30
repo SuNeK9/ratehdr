@@ -199,7 +199,6 @@ func parseZendesk(vals map[string]string, now time.Time) []Limit {
 		if !ok || !isLimitName(name) {
 			continue
 		}
-		v, _, _ = strings.Cut(v, ",") // a proxy may have joined repeated lines
 		l := newLimit(name, Requests, Zendesk)
 		for _, part := range strings.Split(v, ";") {
 			key, val, ok := strings.Cut(part, "=")

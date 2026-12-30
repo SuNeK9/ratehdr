@@ -15,7 +15,8 @@
 //     anthropic-priority-* and anthropic-fast-* variants.
 //   - x-ratelimit-{limit,remaining,used,reset,resource} without a suffix:
 //     GitHub, OpenRouter, Discord (with x-ratelimit-reset-after and
-//     x-ratelimit-bucket), Reddit and many others.
+//     x-ratelimit-bucket, and x-ratelimit-global and x-ratelimit-scope on a
+//     429), Reddit and many others.
 //   - x-ratelimit-{name}-{limit,remaining,reset}, with the bucket name first:
 //     Linear (requests, complexity and per-endpoint limits).
 //   - x-rate-limit-{limit,remaining,reset} with a dash in "rate-limit": the X
@@ -163,6 +164,16 @@ type Info struct {
 	// too large for time.Duration is clamped to the maximum Duration.
 	RetryAfter    time.Duration
 	HasRetryAfter bool
+	// Global is true when the server says a 429 came from a limit on all of
+	// the caller's requests, not one route: Discord's X-RateLimit-Global:
+	// true or X-RateLimit-Scope: global. Pause every queue, not just the one
+	// for this route.
+	Global bool
+	// Scope is Discord's X-RateLimit-Scope in lower case, sent only on a 429:
+	// "user" (a per-route limit for this bot or user), "global" (the caller's limit across
+	// all routes) or "shared" (a limit on the resource, which doesn't count
+	// toward Discord's invalid request limit). Empty when not sent.
+	Scope string
 }
 
 // Find returns the first limit with the given kind, if any.

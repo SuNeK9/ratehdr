@@ -510,3 +510,83 @@ func TestDuplicateKeysDeterministic(t *testing.T) {
 		}
 	}
 }
+
+func TestJoinedValues(t *testing.T) {
+	// Some clients and proxies join repeated lines with ", ".
+	ra := func(h http.Header) time.Duration {
+		t.Helper()
+		info := Parse(h, now)
+		if !info.HasRetryAfter {
+			t.Fatalf("no Retry-After for %v", h)
+		}
+		return info.RetryAfter
+	}
+	date := "Tue, 22 Dec 2026 02:15:30 GMT"
+	for _, c := range []struct {
+		h    http.Header
+		want time.Duration
+	}{
+		{hdr("Retry-After", "5, 5"), 5 * time.Second},
+		{hdr("retry-after", " , 7, 9"), 7 * time.Second},
+		{hdr("retry-after-ms", "250, 250"), 250 * time.Millisecond},
+		{hdr("Retry-After", date), 30 * time.Second},
+		{hdr("Retry-After", date+", "+date), 30 * time.Second},
+		{hdr("Retry-After", date+", 5"), 30 * time.Second},
+		{hdr("Retry-After", "Tuesday, 22-Dec-26 02:15:40 GMT, Tuesday, 22-Dec-26 02:15:40 GMT"), 40 * time.Second},
+		{hdr("Retry-After", "Tue Dec 22 02:15:50 2026, Tue Dec 22 02:15:50 2026"), 50 * time.Second},
+		{hdr("Retry-After", "tue, 22 dec 2026 02:15:30 GMT"), 30 * time.Second},
+	} {
+		if got := ra(c.h); got != c.want {
+			t.Errorf("%v: RetryAfter = %v, want %v", c.h, got, c.want)
+		}
+	}
+
+	checkLimits(t, hdr(
+		"X-RateLimit-Limit", "60, 60",
+		"X-RateLimit-Remaining", "0, 0",
+		"X-RateLimit-Reset", "1797905760, 1797905760",
+		"X-RateLimit-Resource", "core, core",
+	), XRateLimit, []Limit{lim("core", Requests, XRateLimit, 60, 0, after(time.Minute), 0)})
+	at := "Tue, 22 Dec 2026 02:16:00 GMT"
+	checkLimits(t, hdr("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", at+", "+at), XRateLimit,
+		[]Limit{lim("default", Requests, XRateLimit, -1, 0, after(time.Minute), 0)})
+	checkLimits(t, hdr("x-ratelimit-remaining-tokens", "10, 10", "x-ratelimit-reset-tokens", "6m0s, 6m0s"), OpenAI,
+		[]Limit{lim("tokens", Tokens, OpenAI, -1, 10, after(6*time.Minute), 0)})
+	an := Parse(hdr(
+		"anthropic-ratelimit-requests-remaining", "3, 3",
+		"anthropic-ratelimit-requests-reset", "2026-12-22T02:16:00Z, 2026-12-22T02:16:00Z",
+	), now)
+	if len(an.Limits) != 1 || an.Limits[0].Remaining != 3 || !an.Limits[0].Reset.Equal(after(time.Minute)) {
+		t.Errorf("anthropic joined: %+v", an.Limits)
+	}
+
+	// Lists are read whole.
+	ietf := Parse(hdr("RateLimit", `"a";r=1;t=5, "b";r=2`, "RateLimit-Policy", `"a";q=10, "b";q=20`), now)
+	if len(ietf.Limits) != 2 || ietf.Limits[0].Name != "a" || ietf.Limits[1].Max != 20 {
+		t.Errorf("ietf lists: %+v", ietf.Limits)
+	}
+	legacy := Parse(hdr("RateLimit-Limit", "100, 100;w=60", "RateLimit-Remaining", "40, 40"), now)
+	if len(legacy.Limits) != 1 || legacy.Limits[0].Window != time.Minute || legacy.Limits[0].Remaining != 40 {
+		t.Errorf("legacy list: %+v", legacy.Limits)
+	}
+}
+
+func TestSplitJoined(t *testing.T) {
+	for _, c := range []struct {
+		name, value string
+		want        []string
+	}{
+		{"retry-after", "5", []string{"5"}},
+		{"retry-after", "5, 6", []string{"5", " 6"}},
+		{"retry-after", "5, Wed", []string{"5", " Wed"}},
+		{"retry-after", "Wed", []string{"Wed"}},
+		{"retry-after", "Wed,", []string{"Wed,"}},
+		{"ratelimit-limit", "1, 1;w=1", []string{"1, 1;w=1"}},
+		{"ratelimit-policy", "a, b", []string{"a, b"}},
+		{"link", "<a>, <b>", []string{"<a>, <b>"}},
+	} {
+		if got := splitJoined(c.name, c.value); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("splitJoined(%q, %q) = %q, want %q", c.name, c.value, got, c.want)
+		}
+	}
+}

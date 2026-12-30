@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0
+
+- Discord: on a 429, `X-RateLimit-Global` and `X-RateLimit-Scope` are read into the new `Info`
+  fields `Global` and `Scope`. `Global` is true when either header says the limit is global; then pause
+  every queue. They add no limit and no scheme.
+- A value joined from repeated header lines with `", "` (some proxies do this) is split back at the
+  commas and the first non-empty piece is used, as the Swift port already did. HTTP dates stay
+  whole, and `RateLimit`, `RateLimit-Policy` and `RateLimit-Limit` are still read whole as lists.
+  Before, a value like `5, 5` was not a number, so the header was skipped.
+
 ## v0.4.0
 
 Breaking:

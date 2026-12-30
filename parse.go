@@ -61,17 +61,27 @@ func Parse(h http.Header, now time.Time) Info {
 			rlp = append(rlp, vs...)
 			continue
 		}
+		if _, dup := vals[lk]; dup {
+			continue
+		}
+	lines:
 		for _, v := range vs {
-			if v = strings.TrimSpace(v); v != "" {
-				if _, dup := vals[lk]; !dup {
-					vals[lk] = v
+			// A client or proxy may have joined repeated lines with ", ".
+			pieces := []string{v}
+			if strings.Contains(v, ",") {
+				pieces = splitJoined(lk, v)
+			}
+			for _, p := range pieces {
+				if p = strings.TrimSpace(p); p != "" {
+					vals[lk] = p
+					break lines
 				}
-				break
 			}
 		}
 	}
 
 	parseRetryAfter(&info, vals, now)
+	parseScope(&info, vals)
 
 	var limits []Limit
 	limits = append(limits, parseIETF(rl, rlp, now)...)
@@ -126,6 +136,17 @@ func parseRetryAfter(info *Info, vals map[string]string, now time.Time) {
 		info.HasRetryAfter = true
 		info.Source |= RetryAfter
 	}
+}
+
+// parseScope reads Discord's X-RateLimit-Global and X-RateLimit-Scope, which
+// are only sent on a 429. They add no limit and no Source bit.
+//
+// https://docs.discord.com/developers/topics/rate-limits
+func parseScope(info *Info, vals map[string]string) {
+	if s := vals["x-ratelimit-scope"]; isLimitName(s) {
+		info.Scope = strings.ToLower(s)
+	}
+	info.Global = strings.EqualFold(vals["x-ratelimit-global"], "true") || info.Scope == "global"
 }
 
 // parseSeconds parses a non-negative decimal number of seconds. The spec only
@@ -425,11 +446,8 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 	name := "default"
 	if r := vals["x-ratelimit-resource"]; r != "" {
 		name = r
-	} else if b, ok := vals["x-ratelimit-bucket"]; ok {
-		b, _, _ = strings.Cut(b, ",") // a proxy may have joined repeated lines
-		if b = strings.TrimSpace(b); isLimitName(b) {
-			name = b
-		}
+	} else if b := vals["x-ratelimit-bucket"]; isLimitName(b) {
+		name = b
 	}
 	l := newLimit(name, Requests, XRateLimit)
 	if hasLim {
@@ -483,12 +501,8 @@ func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
 		return nil
 	}
 	name := "default"
-	if n, ok := vals["ratelimit-name"]; ok {
-		// A proxy may have joined repeated lines with ", ".
-		n, _, _ = strings.Cut(n, ",")
-		if n = strings.TrimSpace(n); isLimitName(n) {
-			name = n
-		}
+	if n := vals["ratelimit-name"]; isLimitName(n) {
+		name = n
 	}
 	l := newLimit(name, Requests, IETFLegacy)
 	if hasLim {
@@ -512,8 +526,7 @@ func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
 		}
 	}
 	// RateLimit-ResetTime is only a fallback: GitLab always sends
-	// RateLimit-Reset next to it. A value joined with ", " (an HTTP-date
-	// already has a comma) is not split here.
+	// RateLimit-Reset next to it.
 	if l.Reset.IsZero() {
 		if v, ok := vals["ratelimit-resettime"]; ok {
 			if t, ok := parseHTTPDate(v, now); ok {
@@ -547,6 +560,59 @@ func firstToken(v string) string {
 		v = v[:i]
 	}
 	return strings.TrimSpace(v)
+}
+
+// splitPrefixes are the lower-cased header names whose values are split back
+// at the commas by splitJoined.
+var splitPrefixes = []string{
+	"retry-after", "x-ratelimit-", "ratelimit-", "anthropic-", "x-rate-limit", "x-app-limit-", "x-user-limit-",
+	"x-hubspot-ratelimit-", "x-shopify-shop-api-call-limit", "zendesk-ratelimit-",
+}
+
+// splitJoined splits a value that was joined from repeated header lines with
+// ", ", in order. A piece that is only a day name is kept together with the
+// next one, so "Wed, 21 Oct 2015 07:28:00 GMT" (and the RFC 850 form) stays
+// whole. name must be lower case. Only rate limit headers are split, and not
+// the lists (ratelimit, ratelimit-policy, ratelimit-limit).
+func splitJoined(name, value string) []string {
+	if !strings.Contains(value, ",") || name == "ratelimit-limit" || name == "ratelimit-policy" || !hasSplitPrefix(name) {
+		return []string{value}
+	}
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for i := 0; i < len(parts); i++ {
+		if isDayName(strings.TrimSpace(parts[i])) && i+1 < len(parts) {
+			out = append(out, parts[i]+","+parts[i+1])
+			i++
+			continue
+		}
+		out = append(out, parts[i])
+	}
+	return out
+}
+
+func hasSplitPrefix(name string) bool {
+	for _, p := range splitPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+var dayNames = []string{
+	"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
+	"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+}
+
+// isDayName ignores case, like the HTTP-date parser.
+func isDayName(s string) bool {
+	for _, d := range dayNames {
+		if strings.EqualFold(s, d) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseLegacyLimit(v string) (int64, time.Duration) {

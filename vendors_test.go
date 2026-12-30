@@ -310,6 +310,29 @@ func TestGitLabResetTimeFallback(t *testing.T) {
 		"RateLimit-ResetTime", reset.Format(http.TimeFormat),
 	)
 	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 60, 0, -1, reset)})
+
+	// A joined HTTP-date is split back without cutting the date in half.
+	at := reset.Format(http.TimeFormat)
+	h = hdr("RateLimit-Limit", "60", "RateLimit-Remaining", "0", "RateLimit-ResetTime", at+", "+at)
+	checkLimits(t, h, IETFLegacy, []Limit{gitlab("default", 60, 0, -1, reset)})
+}
+
+func TestJoinedValuesInNewFamilies(t *testing.T) {
+	info := Parse(hdr(
+		"X-Shopify-Shop-Api-Call-Limit", "32/40, 32/40",
+		"x-rate-limit-remaining", "5, 5",
+		"x-user-limit-24hour-remaining", "0, 0",
+		"X-HubSpot-RateLimit-Remaining", "3, 3",
+		"X-RateLimit-Requests-Remaining", "7, 7",
+		"Zendesk-RateLimit-Tickets-Index", "total=100; remaining=99; resets=10, total=100; remaining=99; resets=10",
+	), now)
+	var got []int64
+	for _, l := range info.Limits {
+		got = append(got, l.Remaining)
+	}
+	if want := []int64{7, 5, 0, 3, 8, 99}; !reflect.DeepEqual(got, want) {
+		t.Errorf("remaining = %v, want %v", got, want)
+	}
 }
 
 func TestLegacyNameValidated(t *testing.T) {
@@ -376,10 +399,41 @@ func TestDiscord(t *testing.T) {
 		t.Errorf("WaitFor = %v, %v", d, ok)
 	}
 
-	// A global 429 carries only Retry-After, Global and Scope.
+	if info.Global || info.Scope != "" {
+		t.Errorf("no 429 headers, got Global %v Scope %q", info.Global, info.Scope)
+	}
+
+	// A global 429 carries Retry-After, Global and Scope. They add no limit.
 	g := Parse(hdr("Retry-After", "65", "X-RateLimit-Global", "true", "X-RateLimit-Scope", "global"), now)
-	if g.Source != RetryAfter || len(g.Limits) != 0 || g.RetryAfter != 65*time.Second {
+	if g.Source != RetryAfter || len(g.Limits) != 0 || g.RetryAfter != 65*time.Second || !g.Global || g.Scope != "global" {
 		t.Errorf("global 429: %+v", g)
+	}
+
+	// Per-route and shared 429s keep the route headers and are not global.
+	u := Parse(hdr("Retry-After", "2", "X-RateLimit-Limit", "10", "X-RateLimit-Remaining", "0",
+		"X-RateLimit-Bucket", "abcd", "X-RateLimit-Scope", "User"), now)
+	if u.Global || u.Scope != "user" || len(u.Limits) != 1 || u.Limits[0].Name != "abcd" {
+		t.Errorf("user 429: %+v", u)
+	}
+	if s := Parse(hdr("X-RateLimit-Scope", "shared, shared"), now); s.Global || s.Scope != "shared" || s.Source != 0 {
+		t.Errorf("shared 429: %+v", s)
+	}
+	// Global alone, Scope global alone, and values that don't count.
+	for _, c := range []struct {
+		h      http.Header
+		global bool
+		scope  string
+	}{
+		{hdr("X-RateLimit-Global", "True"), true, ""},
+		{hdr("X-RateLimit-Scope", "global"), true, "global"},
+		{hdr("X-RateLimit-Global", "false", "X-RateLimit-Scope", "user"), false, "user"},
+		{hdr("X-RateLimit-Global", "1"), false, ""},
+		{hdr("X-RateLimit-Scope", "a b"), false, ""},
+		{hdr("X-RateLimit-Scope", "\u212Aey"), false, ""},
+	} {
+		if got := Parse(c.h, now); got.Global != c.global || got.Scope != c.scope {
+			t.Errorf("%v: Global %v Scope %q, want %v %q", c.h, got.Global, got.Scope, c.global, c.scope)
+		}
 	}
 
 	// GitHub's resource still wins, and an odd bucket value is not used.
