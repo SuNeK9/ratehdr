@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Linear's per-endpoint request limit now uses `X-RateLimit-Endpoint-Name` as its `Name`.
+  A missing or invalid name falls back to `endpoint-requests`.
+
 ## v0.5.1
 
 - Transport: a guessed wait from a reset far in the future (year 9999, say) saturated

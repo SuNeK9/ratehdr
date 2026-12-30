@@ -47,7 +47,17 @@ func parseNamed(vals map[string]string, now time.Time) []Limit {
 		}
 		g.set(field, v)
 	}
-	return buildLimits(groups, XRateLimitNamed, now)
+	limits := buildLimits(groups, XRateLimitNamed, now)
+	// Derive Kind and Window from the bucket before applying Linear's endpoint name.
+	if name := vals["x-ratelimit-endpoint-name"]; isLimitName(name) {
+		for i := range limits {
+			if limits[i].Name == "endpoint-requests" {
+				limits[i].Name = name
+				break
+			}
+		}
+	}
+	return limits
 }
 
 // parseDashed handles x-rate-limit-{limit,remaining,reset} and the X API's
